@@ -1,6 +1,7 @@
 {
   "name": "claude-agent-sdk-pi",
-  "version": "1.0.8",
+  "version": "1.0.11",
+  "keywords": ["pi-package"],
   "type": "module",
   "dependencies": {
     "@anthropic-ai/claude-agent-sdk": "^0.2.27",
@@ -12,8 +13,6 @@
     "@types/node": "^24.3.0"
   },
   "pi": {
-    "extensions": [
-      "./index.ts"
-    ]
+    "extensions": ["./index.ts"]
   }
 }

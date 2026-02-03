@@ -1,4 +1,4 @@
-import { createAssistantMessageEventStream, getModels, type AssistantMessage, type AssistantMessageEventStream, type Context, type ImageContent, type Model, type SimpleStreamOptions, type Tool } from "@mariozechner/pi-ai";
+import { calculateCost, createAssistantMessageEventStream, getModels, type AssistantMessage, type AssistantMessageEventStream, type Context, type ImageContent, type Model, type SimpleStreamOptions, type Tool } from "@mariozechner/pi-ai";
 import { AuthStorage, type ExtensionAPI } from "@mariozechner/pi-coding-agent";
 import { createSdkMcpServer, query, type SDKMessage, type SDKUserMessage, type SettingSource } from "@anthropic-ai/claude-agent-sdk";
 import type { Base64ImageSource, CacheControlEphemeral, ContentBlockParam, ImageBlockParam, MessageParam, TextBlockParam } from "@anthropic-ai/sdk/resources";
@@ -265,7 +265,7 @@ function readSettingsFile(filePath: string): ProviderSettings {
 			typeof settingsBlock["appendSystemPrompt"] === "boolean"
 				? settingsBlock["appendSystemPrompt"]
 				: undefined;
-		const legacyDisable = settingsBlock["disableSkillsAppend"] === true || settingsBlock["disableAgentsAppend"] === true;
+		const legacyDisable = false;
 		return {
 			appendSystemPrompt: appendSystemPrompt ?? (legacyDisable ? false : undefined),
 		};
@@ -494,39 +494,6 @@ function mapThinkingTokens(reasoning?: SimpleStreamOptions["reasoning"]): number
 	return budgets[reasoning];
 }
 
-function looksLikeEnvName(value: string): boolean {
-	return /^[A-Z0-9_]+$/.test(value);
-}
-
-function looksLikeOAuthKey(value: string): boolean {
-	return value.startsWith("sk-ant-oat");
-}
-
-let cachedAuthStorage: AuthStorage | undefined;
-
-type ApiKeyResolution = {
-	apiKey?: string;
-	isOAuth: boolean;
-};
-
-async function resolveSdkApiKey(options?: SimpleStreamOptions): Promise<ApiKeyResolution> {
-	const candidate = options?.apiKey;
-	if (candidate && !looksLikeEnvName(candidate)) {
-		return { apiKey: candidate, isOAuth: looksLikeOAuthKey(candidate) };
-	}
-	if (candidate && process.env[candidate]) {
-		const value = process.env[candidate];
-		return { apiKey: value, isOAuth: value ? looksLikeOAuthKey(value) : false };
-	}
-	if (!cachedAuthStorage) {
-		cachedAuthStorage = new AuthStorage();
-	}
-	cachedAuthStorage.reload();
-	const credential = cachedAuthStorage.get("anthropic");
-	const apiKey = await cachedAuthStorage.getApiKey("anthropic");
-	return { apiKey, isOAuth: credential?.type === "oauth" || (apiKey ? looksLikeOAuthKey(apiKey) : false) };
-}
-
 function parsePartialJson(input: string, fallback: Record<string, unknown>): Record<string, unknown> {
 	if (!input) return fallback;
 	try {
@@ -558,13 +525,21 @@ function streamClaudeAgentSdk(model: Model<any>, context: Context, options?: Sim
 			timestamp: Date.now(),
 		};
 
-		const abortController = new AbortController();
 		let sdkQuery: ReturnType<typeof query> | undefined;
 		let wasAborted = false;
+		const requestAbort = () => {
+			if (!sdkQuery) return;
+			void sdkQuery.interrupt().catch(() => {
+				try {
+					sdkQuery?.close();
+				} catch {
+					// ignore shutdown errors
+				}
+			});
+		};
 		const onAbort = () => {
 			wasAborted = true;
-			abortController.abort();
-			sdkQuery?.close();
+			requestAbort();
 		};
 		if (options?.signal) {
 			if (options.signal.aborted) onAbort();
@@ -593,24 +568,8 @@ function streamClaudeAgentSdk(model: Model<any>, context: Context, options?: Sim
 			const { sdkTools, customTools, customToolNameToSdk, customToolNameToPi } = resolveSdkTools(context);
 			const promptBlocks = buildPromptBlocks(context, customToolNameToSdk);
 			const prompt = buildPromptStream(promptBlocks);
-			const { apiKey: resolvedApiKey, isOAuth } = await resolveSdkApiKey(options);
-			const env = { ...process.env } as Record<string, string | undefined>;
-			delete env.ANTHROPIC_API_KEY;
-			delete env.ANTHROPIC_OAUTH_TOKEN;
-			delete env.CLAUDE_API_KEY;
 
 			const cwd = (options as { cwd?: string } | undefined)?.cwd ?? process.cwd();
-			if (resolvedApiKey && !isOAuth) {
-				env.ANTHROPIC_API_KEY = resolvedApiKey;
-				env.CLAUDE_API_KEY = resolvedApiKey;
-			}
-			// Keep the environment in sync with the requested working directory so the
-			// underlying SDK (and spawned helpers) receive the same cwd even when
-			// appendSystemPrompt is disabled.
-			if (cwd) {
-				env.PWD = cwd;
-				if (!env.CWD) env.CWD = cwd;
-			}
 
 			const mcpServers = buildCustomToolServers(customTools);
 			const providerSettings = loadProviderSettings();
@@ -625,7 +584,6 @@ function streamClaudeAgentSdk(model: Model<any>, context: Context, options?: Sim
 			const settingSources: SettingSource[] | undefined = appendSystemPrompt ? undefined : ["user", "project"];
 			const queryOptions: NonNullable<Parameters<typeof query>[0]["options"]> = {
 				cwd,
-				abortController,
 				tools: sdkTools,
 				permissionMode: "dontAsk",
 				includePartialMessages: true,
@@ -633,10 +591,7 @@ function streamClaudeAgentSdk(model: Model<any>, context: Context, options?: Sim
 					behavior: "deny",
 					message: TOOL_EXECUTION_DENIED_MESSAGE,
 				}),
-				env,
-				...(systemPromptAppend
-					? { systemPrompt: { type: "preset", preset: "claude_code", append: systemPromptAppend } }
-					: {}),
+				systemPrompt: { type: "preset", preset: "claude_code", append: systemPromptAppend ? systemPromptAppend : undefined },
 				...(settingSources ? { settingSources } : {}),
 				...(mcpServers ? { mcpServers } : {}),
 			};
@@ -650,6 +605,10 @@ function streamClaudeAgentSdk(model: Model<any>, context: Context, options?: Sim
 				prompt,
 				options: queryOptions,
 			});
+
+			if (wasAborted) {
+				requestAbort();
+			}
 
 			for await (const message of sdkQuery) {
 				if (!started) {
@@ -670,6 +629,7 @@ function streamClaudeAgentSdk(model: Model<any>, context: Context, options?: Sim
 							output.usage.cacheWrite = usage?.cache_creation_input_tokens ?? 0;
 							output.usage.totalTokens =
 								output.usage.input + output.usage.output + output.usage.cacheRead + output.usage.cacheWrite;
+							calculateCost(model, output.usage);
 							break;
 						}
 
@@ -792,6 +752,7 @@ function streamClaudeAgentSdk(model: Model<any>, context: Context, options?: Sim
 							if (usage.cache_creation_input_tokens != null) output.usage.cacheWrite = usage.cache_creation_input_tokens;
 							output.usage.totalTokens =
 								output.usage.input + output.usage.output + output.usage.cacheRead + output.usage.cacheWrite;
+							calculateCost(model, output.usage);
 							break;
 						}
 
@@ -817,7 +778,7 @@ function streamClaudeAgentSdk(model: Model<any>, context: Context, options?: Sim
 				}
 			}
 
-			if (wasAborted || abortController.signal.aborted || options?.signal?.aborted) {
+			if (wasAborted || options?.signal?.aborted) {
 				output.stopReason = "aborted";
 				output.errorMessage = "Operation aborted";
 				stream.push({ type: "error", reason: "aborted", error: output });
