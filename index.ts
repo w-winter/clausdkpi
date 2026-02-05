@@ -543,6 +543,30 @@ function extractSkillsAppend(systemPrompt?: string): string | undefined {
 	return rewriteSkillsLocations(skillsBlock);
 }
 
+/**
+ * Extract the "# Model Context" section injected by model-sysprompt-appendix extension
+ *
+ * This section appears before "# Project Context" in pi's system prompt.
+ * We pass it through to the Claude Agent SDK regardless of appendSystemPrompt setting
+ */
+function extractModelContext(systemPrompt?: string): string | undefined {
+	if (!systemPrompt) return undefined;
+	const startMarker = "# Model Context";
+	const endMarkers = ["\n# Project Context", "\n# CLAUDE.md", "\n# Tool usage policy"];
+	const startIndex = systemPrompt.indexOf(startMarker);
+	if (startIndex === -1) return undefined;
+
+	let endIndex = systemPrompt.length;
+	for (const marker of endMarkers) {
+		const idx = systemPrompt.indexOf(marker, startIndex + startMarker.length);
+		if (idx !== -1 && idx < endIndex) {
+			endIndex = idx;
+		}
+	}
+
+	return systemPrompt.slice(startIndex, endIndex).trim();
+}
+
 function loadProviderSettings(): ProviderSettings {
 	const globalSettings = readSettingsFile(GLOBAL_SETTINGS_PATH);
 	const projectSettings = readSettingsFile(PROJECT_SETTINGS_PATH);
@@ -1149,7 +1173,8 @@ function streamClaudeAgentSdk(model: Model<any>, context: Context, options?: Sim
 			const appendSystemPrompt = providerSettings.appendSystemPrompt !== false;
 			const agentsAppend = appendSystemPrompt ? extractAgentsAppend() : undefined;
 			const skillsAppend = appendSystemPrompt ? extractSkillsAppend(context.systemPrompt) : undefined;
-			const appendParts = [agentsAppend, skillsAppend].filter((part): part is string => Boolean(part));
+			const modelContext = extractModelContext(context.systemPrompt);
+			const appendParts = [modelContext, agentsAppend, skillsAppend].filter((part): part is string => Boolean(part));
 			const systemPromptAppend = appendParts.length > 0 ? appendParts.join("\n\n") : undefined;
 			const allowSkillAliasRewrite = Boolean(skillsAppend);
 
