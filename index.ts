@@ -70,15 +70,43 @@ type SessionSdkState = {
 const sdkStateBySessionKey = new Map<string, SessionSdkState>();
 let extensionApi: ExtensionAPI | undefined;
 
-const MODELS = getModels("anthropic").map((model) => ({
-	id: model.id,
-	name: model.name,
-	reasoning: model.reasoning,
-	input: model.input,
-	cost: model.cost,
-	contextWindow: model.contextWindow,
-	maxTokens: model.maxTokens,
-}));
+const MODELS = (() => {
+	const models = getModels("anthropic").map((model) => ({
+		id: model.id,
+		name: model.name,
+		api: "anthropic-messages" as const,
+		reasoning: model.reasoning,
+		input: model.input,
+		cost: model.cost,
+		contextWindow: model.contextWindow,
+		maxTokens: model.maxTokens,
+	}));
+
+	const opus46FallbackModel = {
+		id: "claude-opus-4-6",
+		name: "Claude Opus 4.6",
+		api: "anthropic-messages" as const,
+		reasoning: true,
+		input: ["text", "image"],
+		cost: {
+			input: 5,
+			output: 25,
+			cacheRead: 0.5,
+			cacheWrite: 6.25,
+		},
+		contextWindow: 200000,
+		maxTokens: 128000,
+	};
+
+	const opus46Index = models.findIndex((model) => model.id === opus46FallbackModel.id);
+	if (opus46Index === -1) {
+		models.push(opus46FallbackModel);
+	} else if ((models[opus46Index]?.maxTokens ?? 0) < opus46FallbackModel.maxTokens) {
+		models[opus46Index] = { ...models[opus46Index], ...opus46FallbackModel };
+	}
+
+	return models;
+})();
 
 
 function buildPromptBlocks(
@@ -995,16 +1023,27 @@ function mapStopReason(reason: string | undefined): "stop" | "length" | "toolUse
 	}
 }
 
-function mapThinkingTokens(reasoning?: SimpleStreamOptions["reasoning"]): number | undefined {
+type ThinkingLevel = NonNullable<SimpleStreamOptions["reasoning"]>;
+
+const DEFAULT_THINKING_BUDGETS: Record<ThinkingLevel, number> = {
+	minimal: 2048,
+	low: 8192,
+	medium: 16384,
+	high: 31999,
+	xhigh: 63999,
+};
+
+function mapThinkingTokens(
+	reasoning?: ThinkingLevel,
+	thinkingBudgets?: SimpleStreamOptions["thinkingBudgets"],
+): number | undefined {
 	if (!reasoning) return undefined;
-	const budgets: Record<NonNullable<SimpleStreamOptions["reasoning"]>, number> = {
-		minimal: 1024,
-		low: 2048,
-		medium: 8192,
-		high: 16384,
-		xhigh: 16384,
-	};
-	return budgets[reasoning];
+	const customBudgets = thinkingBudgets as (Partial<Record<ThinkingLevel, number>> | undefined);
+	const customBudget = customBudgets?.[reasoning];
+	if (typeof customBudget === "number" && Number.isFinite(customBudget) && customBudget > 0) {
+		return customBudget;
+	}
+	return DEFAULT_THINKING_BUDGETS[reasoning];
 }
 
 function parsePartialJson(input: string, fallback: Record<string, unknown>): Record<string, unknown> {
@@ -1216,7 +1255,7 @@ function streamClaudeAgentSdk(model: Model<any>, context: Context, options?: Sim
 				...(mcpServers ? { mcpServers } : {}),
 			};
 
-			const maxThinkingTokens = mapThinkingTokens(options?.reasoning);
+			const maxThinkingTokens = mapThinkingTokens(options?.reasoning, options?.thinkingBudgets);
 			if (maxThinkingTokens != null) {
 				queryOptions.maxThinkingTokens = maxThinkingTokens;
 			}
